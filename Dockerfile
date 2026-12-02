@@ -11,7 +11,7 @@ RUN pip install -r requirements.txt
 
 COPY app ./app
 
-EXPOSE 8000 9000/udp
+EXPOSE 8000 9000/udp 9001/udp
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/config', timeout=2).status==200 else 1)"

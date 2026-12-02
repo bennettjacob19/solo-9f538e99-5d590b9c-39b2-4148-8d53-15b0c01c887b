@@ -222,6 +222,200 @@ def main() -> int:
         expect(after["frame_id"], "A", False, 10)
         verify_frames(c, "回滚后")
 
+        # ------------------------------------------------- 4. VLAN30 双路冗余
+        section("4. VLAN30 双路冗余：双发/序号窗口/单路丢包/暂存放行/普通帧隔离")
+        c.post("/reset", params={"clear_logs": "true"}).raise_for_status()
+        expectations.clear()  # 前面场景的日志已被 reset 清空，重新登记预期
+        time.sleep(0.2)
+
+        # 4.0 基线：VLAN30 帧同一序号两路实发，首份受理、重复丢弃
+        s0 = c.get("/v30/status").json()          # A 的收方向（B->A）
+        s0p = c.get("/v30/status/peer").json()    # B 的收方向（A->B）
+        check(s0["window"]["size"] == 64 and s0["window"]["max_accepted"] is None,
+              "收端序号窗口大小 64，初始为空")
+        check({l["link"] for l in s0["links"]} == {1, 2},
+              "每端有 link1/link2 两条本地 UDP 链路")
+
+        f30a = send(c, "A", 30, "冗余基线 A->B VLAN30")
+        f30b = send(c, "B", 30, "冗余基线 B->A VLAN30")
+        time.sleep(0.3)
+        check(f30a["v30_seq"] == 1 and f30b["v30_seq"] == 1,
+              "两个方向的 VLAN30 序号各自从 1 独立递增")
+        rec_b = c.get(f"/v30/seq/peer/{f30a['v30_seq']}").json()
+        rec_a = c.get(f"/v30/seq/{f30b['v30_seq']}").json()
+        links_b = sorted(e["link"] for e in rec_b["copies"] if e["event"] == "received")
+        links_a = sorted(e["link"] for e in rec_a["copies"] if e["event"] == "received")
+        check(links_b == [1, 2] and links_a == [1, 2],
+              "同一 VLAN30 帧在两条链路各实收一份", detail=str(rec_b["copies"]))
+        check(rec_b["accepted"] and rec_b["delivered_vlan"] == 30,
+              "B 端首份有效副本受理并按 VLAN30 交付")
+        st_b = c.get("/v30/status/peer").json()
+        check(st_b["window"]["max_accepted"] == 1
+              and all(l["rx_copy_count"] == 1 for l in st_b["links"]),
+              "窗口最大已受理序号=1，两链路各实收 1 份")
+        # 帧日志里同一 frame_id 在收端有两条 rx（每链路一条），仅一条交付
+        logs_b = c.get("/frames/peer").json()
+        rx_entries = [x for x in logs_b if x["frame_id"] == f30a["frame_id"]]
+        check(sorted(x["link"] for x in rx_entries) == [1, 2]
+              and sum(1 for x in rx_entries if x["delivered_vlan"] == 30) == 1,
+              "收端日志：两条链路各一条 rx 记录，但同一帧只受理/交付一次")
+        dup_notes = [x["note"] for x in rx_entries if "重复副本" in x["note"]]
+        check(len(dup_notes) == 1, "后到的副本被明确记为重复副本丢弃")
+
+        # 4.1 单路丢包：B 的 link1 丢掉下一份副本，link2 仍送达
+        c.post("/v30/link/drop-next/peer", json={"link": 1}).raise_for_status()
+        armed = c.get("/v30/status/peer").json()
+        check(armed["links"][0]["drop_next_armed"] is True,
+              "B 端 link1 已挂 drop-next（仅作用于下一份 VLAN30 副本）")
+        floss = send(c, "A", 30, "单路丢包 A->B：link1 应丢，link2 应送达")
+        time.sleep(0.3)
+        rec = c.get(f"/v30/seq/peer/{floss['v30_seq']}").json()
+        recv_links = sorted(e["link"] for e in rec["copies"] if e["event"] == "received")
+        drop_links = sorted(e["link"] for e in rec["copies"] if e["event"] == "drop-armed")
+        check(drop_links == [1] and recv_links == [2],
+              "link1 副本在入窗口前被丢弃，仅 link2 实收", detail=str(rec["copies"]))
+        check(rec["accepted"] and rec["delivered_vlan"] == 30,
+              "一条互联线丢包时 VLAN30 仍靠第二条链路受理交付（关键 VLAN 保活）")
+        st = c.get("/v30/status/peer").json()
+        check(st["links"][0]["drop_next_armed"] is False,
+              "drop-next 只生效一次，触发后自动解除")
+        check(st["window"]["max_accepted"] == 2,
+              "B 收方向窗口最大已受理序号推进到 2")
+        # 反方向再来一帧，两链路恢复正常
+        frec = send(c, "B", 30, "恢复后 B->A 两路都应收到")
+        time.sleep(0.3)
+        rec2 = c.get(f"/v30/seq/{frec['v30_seq']}").json()
+        check(sorted(e["link"] for e in rec2["copies"] if e["event"] == "received") == [1, 2],
+              "故障注入只打一份，后续帧两链路恢复双收")
+
+        # 4.2 暂存后放行：两路都暂存 → 手动发出后才受理
+        c.post("/v30/link/stash-next/peer", json={"link": 1}).raise_for_status()
+        c.post("/v30/link/stash-next/peer", json={"link": 2}).raise_for_status()
+        fstash = send(c, "A", 30, "两路暂存 A->B：放行前收端不得受理")
+        time.sleep(0.3)
+        rec = c.get(f"/v30/seq/peer/{fstash['v30_seq']}").json()
+        check(rec["accepted"] is False and rec["delivered_vlan"] is None,
+              "两份副本都被暂存，放行前序号未受理、无交付")
+        stash = c.get("/v30/stash/peer").json()["stashed"]
+        check(sorted(s["link"] for s in stash) == [1, 2]
+              and all(s["v30_seq"] == fstash["v30_seq"] for s in stash),
+              "B 端暂存队列含该序号的两份副本，分别来自 link1/link2")
+        check(c.get("/v30/status/peer").json()["window"]["max_accepted"] == 2,
+              "暂存副本不进入序号窗口，最大已受理序号仍为 2")
+        # 放行第一份 → 受理交付；放行第二份 → 重复丢弃
+        rel1 = c.post("/v30/stash/release/peer", json={"link": 1}).json()
+        check(rel1["released"] == 1 and rel1["entries"][0]["delivered_vlan"] == 30,
+              "手动发出 link1 暂存副本后按 VLAN30 受理交付")
+        rel2 = c.post("/v30/stash/release/peer", json={"link": 2}).json()
+        rel2_entry = rel2["entries"][0]
+        check(rel2_entry["delivered_vlan"] is None and "重复副本" in rel2_entry["note"],
+              "随后发出的 link2 副本命中重复，丢弃；同一帧仍只受理一次")
+        rec = c.get(f"/v30/seq/peer/{fstash['v30_seq']}").json()
+        events = [(e["link"], e["event"]) for e in rec["copies"]]
+        check((1, "released") in events and (2, "released") in events
+              and (1, "stashed") in events and (2, "stashed") in events,
+              "按序号可查到 暂存→手动放行→受理/重复 的完整事件链", detail=str(events))
+        check(c.get("/v30/stash/peer").json()["stashed"] == [],
+              "暂存队列已清空")
+
+        # 4.3 暂存期间更高序号已受理 → 放行后落窗判定（仍在 64 窗内 → 晚到受理）
+        c.post("/v30/link/stash-next/peer", json={"link": 1}).raise_for_status()
+        c.post("/v30/link/drop-next/peer", json={"link": 2}).raise_for_status()
+        flate = send(c, "A", 30, "link1 暂存 + link2 丢弃 A->B")
+        time.sleep(0.3)
+        check(c.get(f"/v30/seq/peer/{flate['v30_seq']}").json()["accepted"] is False,
+              "该序号两份副本均未生效，暂未受理")
+        fnew = send(c, "A", 30, "后续正常帧 A->B，先把窗口推进")
+        time.sleep(0.3)
+        check(c.get(f"/v30/seq/peer/{fnew['v30_seq']}").json()["accepted"] is True,
+              "后续帧正常受理，窗口向前推进")
+        rel = c.post("/v30/stash/release/peer", json={}).json()
+        entry = rel["entries"][0]
+        check(entry["v30_seq"] == flate["v30_seq"] and entry["delivered_vlan"] == 30,
+              "窗内从未受理的帧晚到（暂存放行）仍须受理并交付", detail=entry["note"])
+        check(c.get(f"/v30/seq/peer/{flate['v30_seq']}").json()["accepted"] is True,
+              "按序号查询确认晚到帧最终受理")
+
+        # 4.4 普通帧只走 link1，且不受链路故障注入影响
+        c.post("/v30/link/drop-next/peer", json={"link": 1}).raise_for_status()
+        c.post("/v30/link/stash-next/peer", json={"link": 1}).raise_for_status()
+        f10 = send(c, "A", 10, "普通 VLAN10 帧：link1 挂了 V30 注入也不应受影响")
+        f20 = send(c, "A", 20, "普通 VLAN20 帧同上")
+        fu = send(c, "A", None, "普通无标签帧同上")
+        time.sleep(0.3)
+        expect(f10["frame_id"], "B", True, 10)
+        expect(f20["frame_id"], "B", True, 20)
+        expect(fu["frame_id"], "B", False, 10)
+        verify_frames(c, "普通帧隔离")
+        for x in c.get("/frames/peer").json():
+            if x["frame_id"] in (f10["frame_id"], f20["frame_id"], fu["frame_id"]):
+                check(x["link"] == 1 and x["v30_seq"] is None,
+                      f"普通帧 {x['frame_id']} 只走原链路 link1 且无 V30 序号")
+        st = c.get("/v30/status/peer").json()
+        check(st["links"][0]["drop_next_armed"] is True
+              and st["links"][0]["stash_next_armed"] is True,
+              "普通帧不消费 V30 的 drop/stash 开关（仍挂起等待下一份 V30 帧）")
+        c.post("/v30/link/disarm/peer", json={"link": 1}).raise_for_status()
+        check(not any(l["drop_next_armed"] or l["stash_next_armed"]
+                      for l in c.get("/v30/status/peer").json()["links"]),
+              "disarm 可手动取消挂起的注入开关")
+
+        # 4.5 hold_all 与冗余的交互：首份副本受理即暂扣，重复副本仍丢弃
+        c.post("/hold/peer", json={"tagged_too": True}).raise_for_status()
+        fhold = send(c, "A", 30, "hold_all 期间 VLAN30：首份受理暂扣，第二份重复丢弃")
+        time.sleep(0.3)
+        rec = c.get(f"/v30/seq/peer/{fhold['v30_seq']}").json()
+        check(rec["accepted"] is True and rec["held"] is True
+              and rec["delivered_vlan"] is None,
+              "首份有效副本按原规则受理但暂扣（受理只发生一次）")
+        held_peer = c.get("/held/peer").json()
+        check(any(h["frame_id"] == fhold["frame_id"] and h["v30_seq"] == fhold["v30_seq"]
+                  for h in held_peer), "暂扣队列可见该 VLAN30 帧及其序号")
+        rel = c.post("/held/release/peer", json={"discard": False}).json()
+        check(rel["count"] == 1 and rel["entries"][0]["delivered_vlan"] == 30,
+              "暂扣 VLAN30 帧放行后按受理时 VLAN30 交付")
+        rec = c.get(f"/v30/seq/peer/{fhold['v30_seq']}").json()
+        check(rec["held"] is False and rec["delivered_vlan"] == 30,
+              "按序号查询状态同步为已交付、未暂扣")
+        c.post("/hold/off/peer").raise_for_status()
+
+        # 4.6 reset 清空冗余状态
+        c.post("/reset", params={"clear_logs": "true"}).raise_for_status()
+        time.sleep(0.2)
+        st = c.get("/v30/status").json()
+        check(st["window"]["max_accepted"] is None and st["tracked_seqs"] == []
+              and all(l["rx_copy_count"] == 0 and not l["drop_next_armed"]
+                      and not l["stash_next_armed"] and l["stashed_count"] == 0
+                      for l in st["links"]),
+              "reset 后窗口、注册表、链路注入开关与暂存队列全部复位")
+        unknown = c.get("/v30/seq/999").json()
+        check(unknown["tracked"] is False and unknown["copies"] == [],
+              "查询从未见过的序号返回 tracked=false 而不是报错")
+
+        # 4.7 落窗旧帧端到端：暂存 65 份副本期间推进窗口，最早一份落窗后丢弃
+        c.post("/v30/link/stash-next/peer", json={"link": 1}).raise_for_status()
+        c.post("/v30/link/drop-next/peer", json={"link": 2}).raise_for_status()
+        fold = send(c, "A", 30, "落窗试验：最早一份，link1 暂存 / link2 丢弃")
+        time.sleep(0.2)
+        old_seq = fold["v30_seq"]
+        # 再发 65 个正常帧把收端窗口整体推过 old_seq（窗口仅留 max 结尾 64 位）
+        for i in range(65):
+            send(c, "A", 30, f"落窗试验推进帧 {i}")
+        time.sleep(0.8)
+        st = c.get("/v30/status/peer").json()
+        check(st["window"]["max_accepted"] == old_seq + 65
+              and st["window"]["window_low"] == old_seq + 2,
+              "65 个推进帧后窗口下界越过最早暂存帧", detail=str(st["window"]))
+        rel = c.post("/v30/stash/release/peer", json={}).json()
+        old_entry = next(e for e in rel["entries"] if e["v30_seq"] == old_seq)
+        check(old_entry["delivered_vlan"] is None and "落窗旧帧" in old_entry["note"],
+              "落窗旧帧即使晚到也丢弃（64 位窗口之外不受理）", detail=old_entry["note"])
+        old_rec = c.get(f"/v30/seq/peer/{old_seq}").json()
+        check(old_rec["tracked"] is False or old_rec["accepted"] is False,
+              "落窗序号已被注册表按窗口清理或从未受理")
+        check(c.get("/v30/stash/peer").json()["stashed"] == [],
+              "暂存队列最终清空")
+
         # ------------------------------------------------------------ 汇总
         section("汇总")
         total = len(results)

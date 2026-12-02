@@ -17,21 +17,27 @@ from .models import (
     FrameLogEntry,
     HeldFrameInfo,
     HoldRequest,
+    LinkActionRequest,
     ReconfigureRequest,
     ReconfigureResult,
     ReleaseRequest,
     SendFrameRequest,
+    StashReleaseRequest,
     SwitchConfig,
+    V30FrameRecord,
+    V30Status,
 )
-from .switch import DEFAULT_PVID, ReconfigureRejected, SwitchEngine
+from .switch import DEFAULT_PVID, LINKS, REDUNDANT_VLAN, ReconfigureRejected, SwitchEngine
 
 NAME = os.environ.get("SWITCH_NAME", "A").upper()
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "8000"))
 UDP_HOST = os.environ.get("UDP_HOST", "0.0.0.0")
 UDP_PORT = int(os.environ.get("UDP_PORT", "9000"))
+UDP_PORT_2 = int(os.environ.get("UDP_PORT_2", str(UDP_PORT + 1)))
 PEER_HTTP_URL = os.environ.get("PEER_HTTP_URL", "http://switch-b:8000")
 PEER_UDP_HOST = os.environ.get("PEER_UDP_HOST", "switch-b")
 PEER_UDP_PORT = int(os.environ.get("PEER_UDP_PORT", "9000"))
+PEER_UDP_PORT_2 = int(os.environ.get("PEER_UDP_PORT_2", str(PEER_UDP_PORT + 1)))
 
 engine = SwitchEngine(
     name=NAME,
@@ -39,6 +45,8 @@ engine = SwitchEngine(
     udp_port=UDP_PORT,
     peer_udp_host=PEER_UDP_HOST,
     peer_udp_port=PEER_UDP_PORT,
+    udp_port_2=UDP_PORT_2,
+    peer_udp_port_2=PEER_UDP_PORT_2,
 )
 client: httpx.AsyncClient | None = None
 HTTP_TIMEOUT = httpx.Timeout(8.0)
@@ -78,7 +86,7 @@ async def overview() -> dict:
         "switch": NAME,
         "docs": f"http://localhost:{HTTP_PORT}/docs",
         "endpoints": [
-            "POST /send-frame        选择发送端 A/B 与 VLAN(10/20/30/无标签)",
+            "POST /send-frame        选择发送端 A/B 与 VLAN(10/20/30/无标签)；VLAN30 自动双路实发",
             "POST /hold              开启在途帧暂扣（默认仅无标签帧）",
             "POST /held/release      放行/丢弃暂扣帧",
             "GET  /held              查看暂扣队列",
@@ -86,9 +94,17 @@ async def overview() -> dict:
             "POST /restore           失败恢复：两端 PVID 强制回到 10",
             "GET  /config            查本端配置",
             "GET  /config/peer       查对端配置",
-            "GET  /frames            查本端每帧日志（含实收 VLAN）",
+            "GET  /frames            查本端每帧日志（含实收 VLAN、链路、VLAN30 序号）",
             "GET  /frames/peer       查对端每帧日志",
             "POST /reset             演练重置（两端恢复初始状态）",
+            "--- VLAN30 双路冗余（关键 VLAN 保活）---",
+            "POST /v30/link/drop-next       某条链路下一份 VLAN30 副本直接丢掉",
+            "POST /v30/link/stash-next      某条链路下一份 VLAN30 副本暂存（可手动发出）",
+            "POST /v30/link/disarm          取消某条链路已挂的丢包/暂存开关",
+            "GET  /v30/stash                查暂存队列",
+            "POST /v30/stash/release        手动发出暂存副本（重新过序号窗口）",
+            "GET  /v30/status               查序号窗口与两链路状态",
+            "GET  /v30/seq/{v30_seq}        按序号查两路实收与实际交付",
         ],
     }
 
@@ -97,7 +113,11 @@ async def overview() -> dict:
 
 @app.post("/send-frame", tags=["1-数据面-发帧"], response_model=FrameLogEntry)
 async def send_frame(req: SendFrameRequest) -> dict:
-    """选择发送端和 VLAN 发送一帧。vlan 留空 = 无标签帧。"""
+    """选择发送端和 VLAN 发送一帧。vlan 留空 = 无标签帧。
+
+    VLAN 30 带标签帧会在发送端自动复制到 link1/link2 两条本地 UDP 链路实发
+    （同一帧、同一方向序号 v30_seq）；VLAN 10/20 与无标签帧仍只走原链路 link1。
+    """
     if req.sender != NAME:
         # 转发给对端，由对端的 UDP socket 实发
         try:
@@ -335,6 +355,142 @@ async def frames_log_peer() -> list[dict]:
         return r.json()
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"查询对端日志失败: {exc}") from exc
+
+
+# ---------------------------------------------------------------- VLAN30 双路冗余
+
+def _link_of(req: LinkActionRequest) -> int:
+    return int(req.link)
+
+
+@app.post("/v30/link/drop-next", tags=["6-VLAN30双路冗余"], response_model=V30Status)
+async def v30_drop_next(req: LinkActionRequest) -> dict:
+    """让本端指定链路的**下一份** VLAN30 副本在入序号窗口前直接丢掉（仅一次）。"""
+    return engine.arm_drop_next(_link_of(req))
+
+
+@app.post("/v30/link/drop-next/peer", tags=["6-VLAN30双路冗余"], response_model=V30Status)
+async def v30_drop_next_peer(req: LinkActionRequest) -> dict:
+    try:
+        r = await client.post(_peer("/v30/link/drop-next"), json=req.model_dump())
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"对端丢包注入失败: {exc}") from exc
+
+
+@app.post("/v30/link/stash-next", tags=["6-VLAN30双路冗余"], response_model=V30Status)
+async def v30_stash_next(req: LinkActionRequest) -> dict:
+    """让本端指定链路的**下一份** VLAN30 副本暂存（不进序号窗口），等待手动发出。"""
+    return engine.arm_stash_next(_link_of(req))
+
+
+@app.post("/v30/link/stash-next/peer", tags=["6-VLAN30双路冗余"], response_model=V30Status)
+async def v30_stash_next_peer(req: LinkActionRequest) -> dict:
+    try:
+        r = await client.post(_peer("/v30/link/stash-next"), json=req.model_dump())
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"对端暂存注入失败: {exc}") from exc
+
+
+@app.post("/v30/link/disarm", tags=["6-VLAN30双路冗余"], response_model=V30Status)
+async def v30_disarm(req: LinkActionRequest) -> dict:
+    """取消本端指定链路已挂起的丢包/暂存开关。"""
+    return engine.disarm_link(_link_of(req))
+
+
+@app.post("/v30/link/disarm/peer", tags=["6-VLAN30双路冗余"], response_model=V30Status)
+async def v30_disarm_peer(req: LinkActionRequest) -> dict:
+    try:
+        r = await client.post(_peer("/v30/link/disarm"), json=req.model_dump())
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"对端取消注入失败: {exc}") from exc
+
+
+@app.get("/v30/stash", tags=["6-VLAN30双路冗余"])
+async def v30_stash_list() -> dict:
+    return {"switch": NAME, "stashed": engine.list_stashed()}
+
+
+@app.get("/v30/stash/peer", tags=["6-VLAN30双路冗余"])
+async def v30_stash_list_peer() -> dict:
+    try:
+        r = await client.get(_peer("/v30/stash"))
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"查询对端暂存队列失败: {exc}") from exc
+
+
+@app.post("/v30/stash/release", tags=["6-VLAN30双路冗余"])
+async def v30_stash_release(req: StashReleaseRequest) -> dict:
+    """手动发出暂存副本；副本重新进入序号窗口判定（重复/落窗丢弃，窗内晚到受理）。"""
+    return engine.release_stashed(None if req.link is None else int(req.link))
+
+
+@app.post("/v30/stash/release/peer", tags=["6-VLAN30双路冗余"])
+async def v30_stash_release_peer(req: StashReleaseRequest) -> dict:
+    try:
+        r = await client.post(_peer("/v30/stash/release"), json=req.model_dump())
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"对端暂存放行失败: {exc}") from exc
+
+
+@app.get("/v30/status", tags=["6-VLAN30双路冗余"], response_model=V30Status)
+async def v30_status() -> dict:
+    """查本端收方向的序号窗口（最大已受理序号、64 位窗口）与两链路注入/计数状态。"""
+    return engine.v30_status()
+
+
+@app.get("/v30/status/peer", tags=["6-VLAN30双路冗余"], response_model=V30Status)
+async def v30_status_peer() -> dict:
+    try:
+        r = await client.get(_peer("/v30/status"))
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"查询对端冗余状态失败: {exc}") from exc
+
+
+@app.get("/v30/seq", tags=["6-VLAN30双路冗余"])
+async def v30_list_seq() -> dict:
+    """列出本端当前仍在追踪的 VLAN30 方向序号（受 64 位窗口约束）。"""
+    return {"switch": NAME, "redundant_vlan": REDUNDANT_VLAN,
+            "links": list(LINKS), "tracked_seqs": engine.v30_list_seqs()}
+
+
+@app.get("/v30/seq/peer", tags=["6-VLAN30双路冗余"])
+async def v30_list_seq_peer() -> dict:
+    try:
+        r = await client.get(_peer("/v30/seq"))
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"查询对端序号列表失败: {exc}") from exc
+
+
+@app.get("/v30/seq/{v30_seq}", tags=["6-VLAN30双路冗余"], response_model=V30FrameRecord)
+async def v30_get_seq(v30_seq: int) -> dict:
+    """按序号查两路实收事件（copies 中每条带 link）与实际交付 VLAN/暂扣状态。"""
+    if v30_seq < 1:
+        raise HTTPException(400, "v30_seq 必须 >= 1")
+    return engine.v30_get_seq(v30_seq)
+
+
+@app.get("/v30/seq/peer/{v30_seq}", tags=["6-VLAN30双路冗余"], response_model=V30FrameRecord)
+async def v30_get_seq_peer(v30_seq: int) -> dict:
+    try:
+        r = await client.get(_peer(f"/v30/seq/{v30_seq}"))
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"查询对端序号记录失败: {exc}") from exc
 
 
 # ---------------------------------------------------------------- 重置

@@ -7,14 +7,17 @@ services:
       SWITCH_NAME: A
       HTTP_PORT: "8000"
       UDP_HOST: 0.0.0.0
-      UDP_PORT: "9000"
+      UDP_PORT: "9000"        # 互联链路 link1（原链路，普通帧 + VLAN30 副本 1）
+      UDP_PORT_2: "9001"      # 互联链路 link2（VLAN30 第二路副本）
       PEER_HTTP_URL: http://switch-b:8000
       PEER_UDP_HOST: switch-b
       PEER_UDP_PORT: "9000"
+      PEER_UDP_PORT_2: "9001"
     ports:
       - "18000:8000"   # 宿主机访问 A 的 /docs
     expose:
       - "9000/udp"
+      - "9001/udp"
     networks:
       - drillnet
 
@@ -29,13 +32,16 @@ services:
       HTTP_PORT: "8000"
       UDP_HOST: 0.0.0.0
       UDP_PORT: "9000"
+      UDP_PORT_2: "9001"
       PEER_HTTP_URL: http://switch-a:8000
       PEER_UDP_HOST: switch-a
       PEER_UDP_PORT: "9000"
+      PEER_UDP_PORT_2: "9001"
     ports:
       - "18001:8000"   # 宿主机访问 B 的 /docs
     expose:
       - "9000/udp"
+      - "9001/udp"
     networks:
       - drillnet
 

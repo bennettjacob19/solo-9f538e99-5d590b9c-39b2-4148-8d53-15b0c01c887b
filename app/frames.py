@@ -93,6 +93,8 @@ def parse_frame(data: bytes) -> dict:
         "inner_ethertype": f"0x{inner_type:04x}",
         "frame_id": meta.get("frame_id"),
         "sender": meta.get("sender"),
+        # VLAN 30 双路冗余：发送端按方向独立递增的序号（只应出现在带标签帧上）
+        "v30_seq": meta.get("v30_seq"),
         "text": meta.get("text", ""),
         "raw_len": len(data),
         "raw_hex": data.hex(),
